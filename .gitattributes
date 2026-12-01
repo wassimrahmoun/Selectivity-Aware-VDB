@@ -1,0 +1,2 @@
+# Keeping Unix line endings on the bash scripts, so they run in WSL and Git Bash
+*.sh text eol=lf
