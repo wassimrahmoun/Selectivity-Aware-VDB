@@ -125,13 +125,13 @@ def write_table(df: pd.DataFrame, name: str, caption: str, floatfmt: dict | None
         out[c] = out[c].map(lambda v, f=f: "–" if pd.isna(v) else format(v, f))
     md = ["| " + " | ".join(out.columns) + " |", "|" + "---|" * len(out.columns)]
     md += ["| " + " | ".join(str(v) for v in row) + " |" for row in out.itertuples(index=False)]
-    (TAB / f"{name}.md").write_text(f"{caption}\n\n" + "\n".join(md) + "\n")
+    (TAB / f"{name}.md").write_text(f"{caption}\n\n" + "\n".join(md) + "\n", encoding="utf-8")
     cols = "l" * 2 + "r" * (len(out.columns) - 2)
     tex = [r"\begin{table}[t]", r"\centering\small", rf"\caption{{{caption}}}", rf"\label{{tab:{name}}}",
            rf"\begin{{tabular}}{{{cols}}}", r"\toprule", " & ".join(_tex(c) for c in out.columns) + r" \\", r"\midrule"]
     tex += [" & ".join(_tex(str(v)) for v in row) + r" \\" for row in out.itertuples(index=False)]
     tex += [r"\bottomrule", r"\end{tabular}", r"\end{table}"]
-    (TAB / f"{name}.tex").write_text("\n".join(tex) + "\n")
+    (TAB / f"{name}.tex").write_text("\n".join(tex) + "\n", encoding="utf-8")
     print(f"  tables/{name}.md/.tex")
 
 

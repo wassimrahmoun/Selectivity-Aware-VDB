@@ -1,0 +1,11 @@
+date: 2026-12-01T20:43Z
+commit: 13f40a6
+os: MINGW64_NT-10.0-26200 3.4.10-87d57229.x86_64 x86_64
+cpu:  AMD Ryzen 7 5800H with Radeon Graphics         
+memory_gb: 15
+python: 3.12.3
+numpy: 2.5.5
+numba: 0.68.1
+faiss: 1.16.0
+scikit-learn: 1.9.1
+datasets: gist   val/test queries per selectivity: 200/100
