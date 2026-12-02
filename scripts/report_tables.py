@@ -5,9 +5,14 @@
 #     report/generated/tab_*.tex        compact tables (tabular only; captions live in main.tex)
 #     report/figures/*.pdf              copies of results/figures (so report/ compiles on its own)
 #
-# Usage: python scripts/report_tables.py
+# Usage: python scripts/report_tables.py [--results results/] [--out report/generated]
+#
+# When a dataset has no per-query files (results/raw/), the live-planner numbers are rebuilt from
+# <dataset>_planner_test_summary.csv. Recall and mean latency come out the same; p95 and planning
+# overhead need the per-query files, so they are written as "--".
 from __future__ import annotations
 
+import argparse
 import json
 import shutil
 import sys
@@ -33,7 +38,30 @@ TARGET = 0.95
 
 
 def available():
-    return [d for d in ORDER if (RES / "raw" / f"{d}_planner_test.parquet").exists()]
+    return [d for d in ORDER if (RES / "raw" / f"{d}_planner_test.parquet").exists()
+            or (RES / f"{d}_planner_test_summary.csv").exists()]
+
+
+def load_live(ds):
+    # Returning per-query rows when they exist, otherwise one row per (scheme, selectivity, method)
+    # from the summary, weighted by the number of test queries in that cell.
+    f = RES / "raw" / f"{ds}_planner_test.parquet"
+    if f.exists():
+        p = pd.read_parquet(f)
+        return p.assign(w=1.0), True
+    s = pd.read_csv(RES / f"{ds}_planner_test_summary.csv")
+    o = RES / f"{ds}_oracle_test.csv"
+    counts = pd.read_csv(o).groupby(["scheme", "selectivity"]).size() if o.exists() else None
+    w = [counts.get((a, b), 1) if counts is not None else 1 for a, b in zip(s.scheme, s.selectivity)]
+    return s.rename(columns={"mean_ms": "latency_ms"}).assign(w=np.asarray(w, float), overhead_ms=np.nan), False
+
+
+def wmean(d, col):
+    return float(np.average(d[col], weights=d.w)) if len(d) else np.nan
+
+
+def p95(d, per_query):
+    return float(np.percentile(d.latency_ms, 95)) if per_query and len(d) else np.nan
 
 
 class Macros:
@@ -112,22 +140,23 @@ def matched(dsets, mac):
 def live(dsets, mac):
     rows = []
     for ds in dsets:
-        p = pd.read_parquet(RES / "raw" / f"{ds}_planner_test.parquet")
+        p, per_query = load_live(ds)
         for m in ("planner", "threshold", "fixed"):
             d = p[p.plan == m]
-            mac.add(f"live{MACRO[ds]}{m.title()}Ms", d.latency_ms.mean())
-            mac.add(f"live{MACRO[ds]}{m.title()}Rec", d.recall.mean(), "{:.3f}")
-            mac.add(f"live{MACRO[ds]}{m.title()}Pninetyfive", np.percentile(d.latency_ms, 95))
+            mac.add(f"live{MACRO[ds]}{m.title()}Ms", wmean(d, "latency_ms"))
+            mac.add(f"live{MACRO[ds]}{m.title()}Rec", wmean(d, "recall"), "{:.3f}")
+            mac.add(f"live{MACRO[ds]}{m.title()}Pninetyfive", p95(d, per_query))
             for s in schemes(ds):
-                mac.add(f"live{MACRO[ds]}{m.title()}{s.title()}Rec", d[d.scheme == s].recall.mean(), "{:.3f}")
+                mac.add(f"live{MACRO[ds]}{m.title()}{s.title()}Rec", wmean(d[d.scheme == s], "recall"), "{:.3f}")
         pl, th = p[p.plan == "planner"], p[p.plan == "threshold"]
-        ov = pl.overhead_ms.mean() * 1e3
-        sp = th.latency_ms.mean() / pl.latency_ms.mean()
+        ov = pl.overhead_ms.mean() * 1e3 if per_query else np.nan
+        sp = wmean(th, "latency_ms") / wmean(pl, "latency_ms")
         mac.add(f"live{MACRO[ds]}OverheadUs", ov, "{:.0f}")
         mac.add(f"live{MACRO[ds]}Speedup", sp, "{:.1f}")
-        rows.append(f"{NAMES[ds]} & {pl.recall.mean():.3f} & {fmt_ms(pl.latency_ms.mean())} & "
-                    f"{fmt_ms(np.percentile(pl.latency_ms, 95))} & {th.recall.mean():.3f} & {fmt_ms(th.latency_ms.mean())} & "
-                    f"{fmt_ms(np.percentile(th.latency_ms, 95))} & {sp:.1f}$\\times$ & {ov:.0f}")
+        ov_txt = f"{ov:.0f}" if np.isfinite(ov) else "--"
+        rows.append(f"{NAMES[ds]} & {wmean(pl, 'recall'):.3f} & {fmt_ms(wmean(pl, 'latency_ms'))} & "
+                    f"{fmt_ms(p95(pl, per_query))} & {wmean(th, 'recall'):.3f} & {fmt_ms(wmean(th, 'latency_ms'))} & "
+                    f"{fmt_ms(p95(th, per_query))} & {sp:.1f}$\\times$ & {ov_txt}")
     head = (r" & \multicolumn{3}{c}{Planner} & \multicolumn{3}{c}{Threshold rule} & & \\" + "\n"
             + r"\cmidrule(lr){2-4} \cmidrule(lr){5-7}" + "\n"
             + r"Dataset & R@10 & mean & p95 & R@10 & mean & p95 & Speed-up & $\mu$s")
@@ -170,17 +199,25 @@ def best_plan(dsets, mac):
 def datasets_table(dsets, mac):
     rows = []
     for ds in dsets:
-        meta = json.loads((ROOT / "datasets" / ds / "meta.json").read_text())
-        idx = ROOT / "indexes" / ds
-        ivf = json.loads(next(idx.glob("ivf_*.json")).read_text())
-        hnsw = json.loads(next(idx.glob("hnsw_*.json")).read_text())
-        z = np.load(next(idx.glob("hnsw_*.npz")))
+        meta_f, idx = ROOT / "datasets" / ds / "meta.json", ROOT / "indexes" / ds
+        ivf_f, hnsw_f = next(idx.glob("ivf_*.json"), None), next(idx.glob("hnsw_*.json"), None)
+        if not meta_f.exists() or ivf_f is None or hnsw_f is None:
+            print(f"  tab_datasets: skipping {ds} (no local dataset or indexes)")
+            continue
+        meta = json.loads(meta_f.read_text())
+        ivf, hnsw = json.loads(ivf_f.read_text()), json.loads(hnsw_f.read_text())
+        z = np.load(hnsw_f.with_suffix(".npz"))
         graph = sum(z[k].nbytes for k in ("neighbors", "offsets", "cum", "levels")) / 2**20
         raw = meta["n_base"] * meta["dim"] * 4 / 2**20
         sch = "tags" if ds == "yfcc" else "synth."
         n = meta["n_base"]
+        # Build times describe this machine, so they are only shown for results produced here
+        # (the ones with per-query files).
+        local = (RES / "raw" / f"{ds}_planner_test.parquet").exists()
+        ivf_s = f"{ivf['build_seconds']:.0f}" if local else "--"
+        hnsw_s = f"{hnsw['build_seconds']:.0f}" if local else "--"
         rows.append(f"{NAMES[ds]} & {n / 1e6:g}M & {meta['dim']} & {sch} & {raw:.0f} & "
-                    f"{ivf['build_seconds']:.0f} & {hnsw['build_seconds']:.0f} & {graph:.0f}")
+                    f"{ivf_s} & {hnsw_s} & {graph:.0f}")
     head = r"Dataset & $N$ & $d$ & Labels & Vec.\,MiB & IVF\,s & HNSW\,s & Graph\,MiB"
     (OUT / "tab_datasets.tex").write_text(tabular("lrrlrrrr", head, rows), encoding="utf-8")
     mac.add("nDatasets", len(dsets), "{:d}")
@@ -194,6 +231,12 @@ def copy_figures():
 
 
 def main():
+    global RES, OUT
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--results", default=str(RES), help="results folder to read (default: results/)")
+    ap.add_argument("--out", default=str(OUT), help="where to write the .tex files (default: report/generated/)")
+    args = ap.parse_args()
+    RES, OUT = Path(args.results).resolve(), Path(args.out).resolve()
     OUT.mkdir(parents=True, exist_ok=True)
     dsets = available()
     mac = Macros()
@@ -203,7 +246,7 @@ def main():
     datasets_table(dsets, mac)
     mac.write(OUT / "numbers.tex")
     copy_figures()
-    print(f"datasets: {', '.join(dsets)} -> {OUT.relative_to(ROOT)}")
+    print(f"datasets: {', '.join(dsets)} -> {OUT}")
 
 
 if __name__ == "__main__":

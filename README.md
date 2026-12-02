@@ -38,16 +38,18 @@ pip install -r requirements.txt
 pytest                          # run the tests
 ```
 
-Windows (PowerShell):
+Windows: the experiment scripts are bash scripts, so install [Git for Windows](https://git-scm.com/) (it comes with Git Bash) and Python 3.12 (`winget install Python.Python.3.12`). Then, in Git Bash:
 
-```powershell
+```bash
+cd /c/path/to/vector-db-coen6317
 py -3.12 -m venv .venv
-.venv\Scripts\Activate.ps1
+source .venv/Scripts/activate
 pip install -r requirements.txt
-pytest
+pytest                          # run the tests
+export PYTHON=.venv/Scripts/python.exe
 ```
 
-The shell scripts in `scripts/` need bash, so on Windows run them from WSL or Git Bash. They look for the interpreter at `.venv/bin/python`. A Windows virtual environment keeps it at `.venv/Scripts/python.exe`, so point them there with `PYTHON=.venv/Scripts/python.exe scripts/reproduce.sh`.
+Keep the last line: the scripts look for the interpreter at `.venv/bin/python`, but a Windows virtual environment keeps it at `.venv/Scripts/python.exe`. Run the `export` again in every new Git Bash window. WSL (Ubuntu) also works and follows the macOS/Linux steps; keep the repo inside the Linux home folder rather than under `/mnt/c`, since reading files through `/mnt/c` is slow and inflates latency.
 
 ## Datasets
 
@@ -109,7 +111,32 @@ For each dataset, the script:
 
 It then rebuilds `results/figures/` and `results/tables/`. It skips any step whose output already exists (`--force` reruns it), writes logs to `logs/`, and records the software and hardware in `results/environment.txt`.
 
-Our numbers come from an Apple M4 with 16 GB of memory. A full run needs about 10 GB of disk and takes several hours, most of it in the sweeps. Absolute latencies will differ on other machines, but the ranking of the methods should stay the same.
+The results in `results/` come from an Apple M4 with 16 GB of memory. A second, independent run on an AMD Ryzen 7 5800H laptop (Windows, Git Bash) is in `results/reproduction_ryzen/`, including its per-query files. A full run needs about 10 GB of disk and takes several hours, most of it in the sweeps. Absolute latencies will differ on other machines, but the ranking of the methods should stay the same.
+
+If you run `--quick` first, delete `results/raw/` before the full run. The script skips any step whose output already exists, so the small smoke-run sweeps would otherwise be reused as if they were the full ones. The downloaded data, labels, ground truth and indexes can stay.
+
+### Running on Windows
+
+Use Git Bash, with the virtual environment from the setup above:
+
+```bash
+cd /c/path/to/vector-db-coen6317
+source .venv/Scripts/activate
+export PYTHON=.venv/Scripts/python.exe
+
+scripts/reproduce.sh --quick --datasets "sift"   # smoke run, a few minutes after the download
+rm -rf results/raw                               # drop the smoke-run sweeps
+
+scripts/reproduce.sh --datasets "sift"           # then one dataset at a time
+scripts/reproduce.sh --datasets "deep"
+scripts/reproduce.sh --datasets "glove"
+scripts/reproduce.sh --datasets "yfcc"
+scripts/reproduce.sh --datasets "gist"
+```
+
+Plain `scripts/reproduce.sh` runs all five datasets in one go. Leave the Git Bash window open until it finishes; closing it stops the run. If a step fails, the script prints the end of that step's log and stops, and running the same command again picks up from there.
+
+Latency is measured one query at a time, so keep the laptop plugged in, on its best-performance power mode, with sleep turned off and other programs closed. If downloads or index builds crawl, Windows Defender scanning the large files under `datasets/` and `indexes/` is a likely cause; adding those two folders to its exclusions helps.
 
 You can also run single steps by hand, for example:
 
@@ -150,7 +177,13 @@ The script writes figures to `results/figures/` as PDF and PNG, and tables to `r
 - `planner_choices_<dataset>`: share of test queries sent to each plan
 - `tables/planner_results`, `tables/best_plan`, `tables/indexes`: the numbers behind the figures, plus index build time and memory
 
-The PDFs embed TrueType fonts, as the ACM template requires. The script reads the per-query files in `results/raw/`, which are not committed, so regenerating figures needs a local run of the sweeps first. Datasets without those files are skipped.
+The PDFs embed TrueType fonts, as the ACM template requires.
+
+The per-query files in `results/raw/` are not committed, so a fresh clone has only the summary CSVs. The script then works from the summaries: the recall-latency figures, the planner comparison and the best-plan table come out exactly as with the per-query files. Three outputs need the per-query files and are left as they are when those files are missing: `planner_choices_<dataset>`, the p50/p95 columns of `tables/planner_results`, and `tables/indexes`. The index table also reads build times from `indexes/` on the current machine, so it is only rebuilt for results produced on that machine.
+
+To work on another results folder, pass `--results`, for example `python scripts/make_figures.py --results results/reproduction_ryzen`. Figures and tables are written inside that folder.
+
+`scripts/report_tables.py` writes LaTeX tables and `\newcommand` number macros for the report into `report/generated/`, and copies the figure PDFs into `report/figures/`. It takes the same `--results` option, plus `--out` for the destination. Without per-query files, it writes p95 latency, planning overhead and index build times as `--`.
 
 ### Checking the committed results
 

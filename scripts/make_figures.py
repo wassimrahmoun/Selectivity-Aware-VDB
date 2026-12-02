@@ -154,6 +154,23 @@ def load_planner(ds):
     return pd.read_parquet(f) if f.exists() else None
 
 
+def has_raw(ds):
+    # Per-query files exist only for runs made on this machine (they are not committed).
+    return (RES / "raw" / f"{ds}_planner_test.parquet").exists()
+
+
+def load_planner_summary(ds):
+    f = RES / f"{ds}_planner_test_summary.csv"
+    return pd.read_csv(f) if f.exists() else None
+
+
+def cell_weights(ds):
+    # Counting test queries per (scheme, selectivity) from the oracle file, which covers the same
+    # test rows as the live planner run. Without it, every selectivity level gets the same weight.
+    o = load_oracle(ds)
+    return None if o is None else o.groupby(["scheme", "selectivity"]).size()
+
+
 def load_oracle(ds):
     f = RES / f"{ds}_oracle_test.csv"
     return pd.read_csv(f) if f.exists() else None
@@ -215,6 +232,7 @@ def planner_rows(datasets):
     for ds in datasets:
         p = load_planner(ds)
         if p is None:
+            rows += planner_rows_from_summary(ds)
             continue
         o = load_oracle(ds)
         for scheme in schemes_of(ds):
@@ -232,6 +250,33 @@ def planner_rows(datasets):
                                      mean_ms=d.latency_ms.mean(), p50_ms=d.latency_ms.median(),
                                      p95_ms=np.percentile(d.latency_ms, 95), overhead_us=np.nan))
     return pd.DataFrame(rows)
+
+
+def planner_rows_from_summary(ds):
+    # Rebuilding the per-scheme means from the per-selectivity summary when the per-query file is
+    # missing. Recall and mean latency come out the same (weighted by queries per selectivity);
+    # p50, p95 and planning overhead need the per-query file, so they are left empty.
+    s = load_planner_summary(ds)
+    if s is None:
+        return []
+    w = cell_weights(ds)
+    s = s.assign(w=[w.get((a, b), 1) if w is not None else 1 for a, b in zip(s.scheme, s.selectivity)])
+    rows = []
+    for scheme in schemes_of(ds):
+        for m in ("planner", "threshold", "fixed"):
+            d = s[(s.scheme == scheme) & (s.plan == m)]
+            if len(d):
+                rows.append(dict(dataset=ds, scheme=scheme, method=m, recall=np.average(d.recall, weights=d.w),
+                                 mean_ms=np.average(d.mean_ms, weights=d.w), p50_ms=np.nan, p95_ms=np.nan,
+                                 overhead_us=np.nan, from_summary=True))
+        o = load_oracle(ds)
+        if o is not None:
+            d = o[o.scheme == scheme]
+            if len(d):
+                rows.append(dict(dataset=ds, scheme=scheme, method="oracle", recall=d.recall.mean(),
+                                 mean_ms=d.latency_ms.mean(), p50_ms=d.latency_ms.median(),
+                                 p95_ms=np.percentile(d.latency_ms, 95), overhead_us=np.nan, from_summary=True))
+    return rows
 
 
 def fig_planner_comparison(datasets):
@@ -285,7 +330,7 @@ def fig_planner_comparison(datasets):
 def fig_planner_choices(ds):
     p = load_planner(ds)
     if p is None:
-        print(f"  skip planner_choices_{ds}: no planner results")
+        print(f"  skip planner_choices_{ds}: needs results/raw/{ds}_planner_test.parquet (existing figure kept)")
         return
     p = p[p.plan == "planner"].copy()
     p["chosen_plan"] = p.chosen.str.rsplit("@", n=1).str[0]
@@ -323,6 +368,10 @@ def fig_planner_choices(ds):
 
 def table_planner(df):
     if df.empty:
+        return
+    if "from_summary" in df and df.from_summary.fillna(False).astype(bool).any():
+        # Not overwriting a table that has p50/p95 with one that cannot have them.
+        print("  skip tables/planner_results: p50/p95 need the per-query files (existing table kept)")
         return
     t = df.copy()
     base = t[t.method == "threshold"].set_index(["dataset", "scheme"]).mean_ms
@@ -404,11 +453,18 @@ def _n_labels(ds):
 
 
 def main():
+    global RES, FIG, TAB
     ap = argparse.ArgumentParser()
     ap.add_argument("--datasets", nargs="+", default=None)
+    ap.add_argument("--results", default=str(RES),
+                    help="results folder to read (default: results/); figures and tables go inside it")
     args = ap.parse_args()
-    datasets = args.datasets or [d for d in DATASET_NAMES if (RES / "raw" / f"{d}_planner_test.parquet").exists()]
+    RES = Path(args.results).resolve()
+    FIG, TAB = RES / "figures", RES / "tables"
+    datasets = args.datasets or [d for d in DATASET_NAMES
+                                 if has_raw(d) or (RES / f"{d}_planner_test_summary.csv").exists()]
     setup_style()
+    print(f"results: {RES}")
     print(f"datasets: {', '.join(datasets)}")
     for ds in datasets:
         fig_recall_latency(ds)
@@ -416,7 +472,12 @@ def main():
     df = fig_planner_comparison(datasets)
     table_planner(df)
     table_best_plan(datasets)
-    table_indexes(datasets)
+    # Build times and sizes come from the indexes on this machine, so they only describe results
+    # that were produced here, which are the ones with per-query files.
+    local = [d for d in datasets if has_raw(d)]
+    if len(local) < len(datasets):
+        print("  skip tables/indexes for results made elsewhere (existing table kept)")
+    table_indexes(local)
 
 
 if __name__ == "__main__":
